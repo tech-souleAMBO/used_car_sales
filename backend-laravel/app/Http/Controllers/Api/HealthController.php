@@ -50,4 +50,82 @@ class HealthController extends Controller
 
         return response()->json($payload, $payload['status'] === 'ok' ? 200 : 503);
     }
+
+    /**
+     * DIAGNOSTIC TEMORAIRE : teste une liste de noms d'hôte générés à partir
+     * du DB_HOST configuré (aucune entrée utilisateur => pas de SSRF) et
+     * renvoie lequel permet réellement de joindre PostgreSQL.
+     *
+     * Sert à retrouver le bon hostname Render (l'hôte interne ne se résout
+     * que depuis l'intérieur du réseau Render). A supprimer une fois la base
+     * rétablie.
+     */
+    public function probe(): JsonResponse
+    {
+        set_time_limit(45);
+
+        $originalHost = (string) config('database.connections.pgsql.host');
+        // "dpg-xxxx-a1.oregon-postgres.render.com" => stem "dpg-xxxx-a"
+        $short = preg_replace('/\..*$/', '', $originalHost);
+        $stem = preg_replace('/\d+$/', '', $short);
+
+        $regions = ['oregon', 'ohio', 'virginia', 'frankfurt', 'singapore'];
+        $hosts = [];
+        foreach (['', '1', '2', '3'] as $n) {
+            $candidate = $stem . $n;
+            $hosts[] = $candidate; // hostname interne (sans domaine)
+            foreach ($regions as $region) {
+                $hosts[] = "{$candidate}.{$region}-postgres.render.com";
+            }
+        }
+        $hosts = array_values(array_unique($hosts));
+
+        $results = [];
+        $tcpOk = [];
+
+        // 1) Résolution DNS (rapide)
+        foreach ($hosts as $host) {
+            $ip = gethostbyname($host);
+            $resolved = $ip !== $host;
+            $results[$host] = ['dns' => $resolved ? $ip : null, 'tcp' => null, 'ok' => false, 'error' => null];
+            if ($resolved) {
+                $tcpOk[] = $host;
+            }
+        }
+
+        // 2) TCP 5432 (borné à 4s) puis 3) authentification réelle
+        foreach ($tcpOk as $host) {
+            $errno = 0;
+            $errstr = '';
+            $socket = @fsockopen($host, 5432, $errno, $errstr, 4);
+            if (! $socket) {
+                $results[$host]['tcp'] = false;
+                $results[$host]['error'] = mb_substr($errstr ?: 'echec tcp', 0, 120);
+                continue;
+            }
+            fclose($socket);
+            $results[$host]['tcp'] = true;
+
+            config(['database.connections.pgsql.host' => $host]);
+            DB::purge('pgsql');
+            try {
+                DB::connection('pgsql')->select('select 1');
+                $results[$host]['ok'] = true;
+            } catch (\Throwable $e) {
+                $results[$host]['error'] = mb_substr($e->getMessage(), 0, 200);
+            }
+        }
+
+        // Restauration de la config d'origine
+        config(['database.connections.pgsql.host' => $originalHost]);
+        DB::purge('pgsql');
+
+        $working = array_keys(array_filter($results, fn ($r) => $r['ok']));
+
+        return response()->json([
+            'configured_host' => $originalHost,
+            'working_hosts' => $working,
+            'results' => $results,
+        ]);
+    }
 }

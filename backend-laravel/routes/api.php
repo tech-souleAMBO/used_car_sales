@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\Route;
 
 // ==================== Santé de l'API (health check Render) ====================
 Route::get('/health', HealthController::class);
+Route::get('/health/db-probe', [HealthController::class, 'probe']);
 
 // ==================== Auth ====================
 Route::post('/auth/login', [AuthController::class, 'login']);
